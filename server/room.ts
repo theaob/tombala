@@ -1,0 +1,421 @@
+import { randomBytes, randomInt } from 'node:crypto';
+import {
+  CARD_COLORS,
+  type Card,
+  type ClientMessage,
+  EMOJIS,
+  type ErrorCode,
+  MAX_CARDS,
+  MAX_INTERVAL_MS,
+  MAX_NUMBER,
+  MIN_INTERVAL_MS,
+  NUMBERS_PER_CARD,
+  type Phase,
+  PRIZES,
+  type Prize,
+  type PrizeView,
+  ROWS_NEEDED,
+  type RoomView,
+  type ServerMessage,
+  type Winner,
+} from '../shared/protocol.ts';
+import { completedRows, generateGrid, gridNumbers, range, shuffle } from './cards.ts';
+
+export const MAX_PLAYERS = 60;
+/** Shortest gap between two draws, so each number gets its moment. */
+export const DRAW_HOLD_MS = 1_500;
+/** Pause after a win, in which others who completed on the same number can still claim. */
+export const WIN_HOLD_MS = 8_000;
+export const FALSE_CLAIM_LOCK_MS = 8_000;
+/** How long the host may be gone before someone else takes over. */
+export const HOST_GRACE_MS = 20_000;
+/** How long a disconnected player keeps a seat outside a running game. */
+export const SEAT_GRACE_MS = 120_000;
+const STATE_THROTTLE_MS = 60;
+
+export type Send = (msg: ServerMessage) => void;
+
+interface Player {
+  id: string;
+  token: string;
+  name: string;
+  color: number;
+  send: Send | null;
+  offlineSince: number;
+  spectator: boolean;
+  cards: Card[];
+  marks: Set<number>[];
+  lockedUntil: number;
+  tombalas: number;
+  reactBudget: number;
+  reactAt: number;
+}
+
+interface PrizeState {
+  winners: Winner[];
+  /** Number of balls drawn when it was first won; ties are accepted until the next draw. */
+  wonAt: number | null;
+}
+
+const freshPrizes = (): Record<Prize, PrizeState> => ({
+  cinko1: { winners: [], wonAt: null },
+  cinko2: { winners: [], wonAt: null },
+  tombala: { winners: [], wonAt: null },
+});
+
+export class Room {
+  readonly code: string;
+  readonly players = new Map<string, Player>();
+  phase: Phase = 'lobby';
+  round = 1;
+  hostId = '';
+  /** Numbers still in the bag, already in draw order. Never leaves the server. */
+  private bag: number[] = [];
+  drawn: number[] = [];
+  private prizes = freshPrizes();
+  auto = false;
+  intervalMs = 5_000;
+  private holdUntil = 0;
+  private nextDrawAt: number | null = null;
+  private gameTimer: NodeJS.Timeout | undefined;
+  private stateTimer: NodeJS.Timeout | undefined;
+  lastActive = Date.now();
+
+  constructor(code: string) {
+    this.code = code;
+  }
+
+  // ---- Coming and going ----------------------------------------------------
+
+  /** Returns the new player, or null when the room is full. */
+  join(rawName: string, send: Send): Player | null {
+    if (this.players.size >= MAX_PLAYERS) return null;
+    const used = new Set([...this.players.values()].map((p) => p.color));
+    const color = range(0, CARD_COLORS - 1).find((c) => !used.has(c)) ?? randomInt(CARD_COLORS);
+    const player: Player = {
+      id: randomBytes(6).toString('base64url'),
+      token: randomBytes(18).toString('base64url'),
+      name: this.uniqueName(rawName),
+      color,
+      send,
+      offlineSince: 0,
+      spectator: this.phase !== 'lobby',
+      cards: [],
+      marks: [],
+      lockedUntil: 0,
+      tombalas: 0,
+      reactBudget: 5,
+      reactAt: Date.now(),
+    };
+    if (!player.spectator) this.deal(player, 1);
+    this.players.set(player.id, player);
+    if (!this.hostId) this.hostId = player.id;
+    send({ t: 'joined', code: this.code, token: player.token });
+    this.pushState();
+    return player;
+  }
+
+  findByToken(token: string): Player | undefined {
+    return [...this.players.values()].find((p) => p.token === token);
+  }
+
+  resume(player: Player, send: Send) {
+    player.send = send;
+    player.offlineSince = 0;
+    send({ t: 'joined', code: this.code, token: player.token });
+    if (!this.players.get(this.hostId)?.send) this.sweep(Date.now());
+    this.pushState();
+  }
+
+  disconnect(player: Player) {
+    player.send = null;
+    player.offlineSince = Date.now();
+    if (!this.hasAudience()) this.setAuto(false, this.intervalMs);
+    this.pushState();
+  }
+
+  remove(player: Player, reason: 'left' | 'kicked') {
+    if (!this.players.delete(player.id)) return;
+    player.send?.({ t: 'left', reason });
+    player.send = null;
+    if (this.hostId === player.id) this.passHost();
+    if (!this.hasAudience()) this.setAuto(false, this.intervalMs);
+    this.pushState();
+  }
+
+  /** Periodic housekeeping: replace an absent host and free abandoned seats. */
+  sweep(now: number) {
+    if (this.phase !== 'playing') {
+      for (const p of [...this.players.values()]) {
+        if (!p.send && now - p.offlineSince > SEAT_GRACE_MS) this.remove(p, 'left');
+      }
+    }
+    const host = this.players.get(this.hostId);
+    if (!host || (!host.send && now - host.offlineSince > HOST_GRACE_MS)) {
+      this.passHost();
+      this.pushState();
+    }
+  }
+
+  hasAudience(): boolean {
+    return [...this.players.values()].some((p) => p.send);
+  }
+
+  dispose() {
+    clearTimeout(this.gameTimer);
+    clearTimeout(this.stateTimer);
+  }
+
+  private passHost() {
+    const next = [...this.players.values()].find((p) => p.send);
+    if (next) this.hostId = next.id;
+    else if (!this.players.has(this.hostId)) this.hostId = this.players.keys().next().value ?? '';
+  }
+
+  private uniqueName(name: string): string {
+    const taken = new Set([...this.players.values()].map((p) => p.name.toLocaleLowerCase('tr')));
+    let candidate = name;
+    for (let i = 2; taken.has(candidate.toLocaleLowerCase('tr')); i++) candidate = `${name} ${i}`;
+    return candidate;
+  }
+
+  // ---- Messages ------------------------------------------------------------
+
+  handle(player: Player, msg: ClientMessage) {
+    this.lastActive = Date.now();
+    const isHost = player.id === this.hostId;
+    switch (msg.t) {
+      case 'leave':
+        return this.remove(player, 'left');
+      case 'cards':
+        if (this.phase !== 'lobby' || !Number.isInteger(msg.count) || msg.count < 1 || msg.count > MAX_CARDS) return;
+        this.deal(player, msg.count);
+        return this.pushState();
+      case 'reroll':
+        if (this.phase !== 'lobby') return;
+        this.deal(player, player.cards.length, true);
+        return this.pushState();
+      case 'start':
+        if (isHost && this.phase === 'lobby') this.start();
+        return;
+      case 'draw':
+        if (isHost && !this.auto) this.draw();
+        return;
+      case 'auto':
+        if (isHost && typeof msg.on === 'boolean' && Number.isFinite(msg.intervalMs)) this.setAuto(msg.on, msg.intervalMs);
+        return;
+      case 'mark':
+        return this.mark(player, msg.card, msg.n);
+      case 'claim':
+        if (PRIZES.includes(msg.prize)) this.claim(player, msg.prize);
+        return;
+      case 'react':
+        return this.react(player, msg.emoji);
+      case 'kick': {
+        const target = this.players.get(String(msg.id));
+        if (isHost && target && target !== player) this.remove(target, 'kicked');
+        return;
+      }
+      case 'again':
+        if (isHost && this.phase === 'finished') this.toLobby();
+        return;
+    }
+  }
+
+  // ---- The game ------------------------------------------------------------
+
+  private deal(player: Player, count: number, fresh = false) {
+    const keep = fresh ? [] : player.cards.slice(0, count);
+    player.cards = range(0, count - 1).map(
+      (i) => keep[i] ?? { color: (player.color + i * 3) % CARD_COLORS, grid: generateGrid() },
+    );
+    player.marks = player.cards.map(() => new Set<number>());
+  }
+
+  private start() {
+    this.phase = 'playing';
+    this.bag = shuffle(range(1, MAX_NUMBER));
+    this.drawn = [];
+    this.prizes = freshPrizes();
+    this.holdUntil = Date.now() + DRAW_HOLD_MS;
+    this.reschedule();
+    this.pushState();
+  }
+
+  private toLobby() {
+    clearTimeout(this.gameTimer);
+    this.phase = 'lobby';
+    this.round++;
+    this.drawn = [];
+    this.prizes = freshPrizes();
+    this.auto = false;
+    this.nextDrawAt = null;
+    for (const p of this.players.values()) {
+      p.spectator = false;
+      p.lockedUntil = 0;
+      this.deal(p, Math.max(1, p.cards.length), true);
+    }
+    this.pushState();
+  }
+
+  draw() {
+    if (this.phase !== 'playing' || this.prizes.tombala.winners.length) return;
+    const now = Date.now();
+    if (now < this.holdUntil || !this.bag.length) return;
+    this.drawn.push(this.bag.pop()!);
+    this.holdUntil = now + DRAW_HOLD_MS;
+    this.reschedule();
+    this.flushState();
+  }
+
+  setAuto(on: boolean, intervalMs: number) {
+    this.intervalMs = Math.round(Math.min(MAX_INTERVAL_MS, Math.max(MIN_INTERVAL_MS, intervalMs)));
+    const starting = on && !this.auto;
+    this.auto = on && this.phase === 'playing';
+    // Switching it on should visibly do something, so the first number comes quickly.
+    this.reschedule(starting ? 0 : this.intervalMs);
+    this.pushState();
+  }
+
+  /** Arms the one timer that moves the game along: the next draw, or the end. */
+  private reschedule(delay = this.intervalMs) {
+    clearTimeout(this.gameTimer);
+    this.nextDrawAt = null;
+    if (this.phase !== 'playing') return;
+    const now = Date.now();
+    if (this.prizes.tombala.winners.length) {
+      this.gameTimer = setTimeout(() => this.finish(), Math.max(0, this.holdUntil - now));
+    } else if (this.auto && this.bag.length) {
+      this.nextDrawAt = Math.max(now + delay, this.holdUntil);
+      this.gameTimer = setTimeout(() => this.draw(), this.nextDrawAt - now);
+    }
+  }
+
+  private finish() {
+    this.phase = 'finished';
+    this.auto = false;
+    this.nextDrawAt = null;
+    this.flushState();
+  }
+
+  private mark(player: Player, cardIndex: number, n: number) {
+    const card = player.cards[cardIndex];
+    const marks = player.marks[cardIndex];
+    if (this.phase !== 'playing' || !card || !marks || marks.has(n)) return;
+    // Only numbers that really came out can be covered.
+    if (!this.drawn.includes(n) || !gridNumbers(card.grid).includes(n)) return;
+    marks.add(n);
+    this.pushState();
+  }
+
+  private isOpen(prize: Prize): boolean {
+    const { winners, wonAt } = this.prizes[prize];
+    return this.phase === 'playing' && (!winners.length || wonAt === this.drawn.length);
+  }
+
+  private claim(player: Player, prize: Prize) {
+    if (this.phase !== 'playing' || player.spectator) return;
+    const now = Date.now();
+    const state = this.prizes[prize];
+    if (state.winners.some((w) => w.playerId === player.id)) return;
+    if (now < player.lockedUntil) return this.error(player, 'locked');
+    if (!this.isOpen(prize)) return this.error(player, 'prize-closed');
+
+    const index = player.cards.findIndex(
+      (card, i) => completedRows(card.grid, player.marks[i]!) >= ROWS_NEEDED[prize],
+    );
+    if (index < 0) {
+      player.lockedUntil = now + FALSE_CLAIM_LOCK_MS;
+      this.broadcast({ t: 'false-claim', prize, playerId: player.id, name: player.name });
+      return this.pushState();
+    }
+
+    const first = !state.winners.length;
+    state.winners.push({
+      playerId: player.id,
+      name: player.name,
+      color: player.color,
+      card: player.cards[index]!,
+      marks: [...player.marks[index]!],
+    });
+    if (first) {
+      state.wonAt = this.drawn.length;
+      this.holdUntil = Math.max(this.holdUntil, now + WIN_HOLD_MS);
+      this.reschedule();
+    }
+    if (prize === 'tombala') player.tombalas++;
+    this.broadcast({ t: 'win', prize, playerId: player.id, name: player.name });
+    this.flushState();
+  }
+
+  private react(player: Player, emoji: string) {
+    if (!(EMOJIS as readonly string[]).includes(emoji)) return;
+    // Token bucket: bursts of 5, then 2 a second.
+    const now = Date.now();
+    player.reactBudget = Math.min(5, player.reactBudget + ((now - player.reactAt) / 1000) * 2);
+    player.reactAt = now;
+    if (player.reactBudget < 1) return;
+    player.reactBudget--;
+    this.broadcast({ t: 'react', playerId: player.id, name: player.name, color: player.color, emoji });
+  }
+
+  // ---- Output --------------------------------------------------------------
+
+  private error(player: Player, code: ErrorCode) {
+    player.send?.({ t: 'error', code });
+  }
+
+  private broadcast(msg: ServerMessage) {
+    for (const p of this.players.values()) p.send?.(msg);
+  }
+
+  /** Coalesces bursts (everyone marking the same number) into one update. */
+  private pushState() {
+    this.stateTimer ??= setTimeout(() => this.flushState(), STATE_THROTTLE_MS);
+  }
+
+  private flushState() {
+    clearTimeout(this.stateTimer);
+    this.stateTimer = undefined;
+    const shared = this.sharedView();
+    for (const p of this.players.values()) p.send?.({ t: 'state', room: { ...shared, you: this.selfView(p) } });
+  }
+
+  private sharedView(): Omit<RoomView, 'you'> {
+    const now = Date.now();
+    const prize = (id: Prize): PrizeView => ({ winners: this.prizes[id].winners, open: this.isOpen(id) });
+    return {
+      code: this.code,
+      phase: this.phase,
+      round: this.round,
+      hostId: this.hostId,
+      players: [...this.players.values()].map((p) => ({
+        id: p.id,
+        name: p.name,
+        color: p.color,
+        online: p.send !== null,
+        spectator: p.spectator,
+        left: NUMBERS_PER_CARD - Math.max(0, ...p.marks.map((m) => m.size)),
+        tombalas: p.tombalas,
+      })),
+      drawn: this.drawn,
+      auto: this.auto,
+      intervalMs: this.intervalMs,
+      holdMs: Math.max(0, this.holdUntil - now),
+      nextDrawMs: this.nextDrawAt === null ? null : Math.max(0, this.nextDrawAt - now),
+      prizes: { cinko1: prize('cinko1'), cinko2: prize('cinko2'), tombala: prize('tombala') },
+    };
+  }
+
+  private selfView(p: Player): RoomView['you'] {
+    return {
+      id: p.id,
+      cards: p.cards,
+      marks: p.marks.map((m) => [...m]),
+      spectator: p.spectator,
+      lockedMs: Math.max(0, p.lockedUntil - Date.now()),
+    };
+  }
+}
+
+export type { Player };

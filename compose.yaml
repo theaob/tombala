@@ -1,0 +1,7 @@
+services:
+  tombala:
+    image: ghcr.io/theaob/tombala:latest
+    restart: unless-stopped
+    ports:
+      - '3000:3000'
+    read_only: true

@@ -1,0 +1,35 @@
+{
+  "name": "tombala",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Gerçek zamanlı, çok oyunculu Türk tombalası",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "npm run build:server && concurrently -k -n server,web \"node dist/server.cjs\" \"vite\"",
+    "build": "npm run build:web && npm run build:server",
+    "build:web": "vite build",
+    "build:server": "esbuild server/index.ts --bundle --platform=node --format=cjs --target=node22 --outfile=dist/server.cjs",
+    "start": "node dist/server.cjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@fontsource-variable/onest": "^6.0.2",
+    "@fontsource/paytone-one": "^6.0.2",
+    "preact": "^11.3.0",
+    "uqr": "^0.1.3",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@types/ws": "^8.18.2",
+    "concurrently": "^10.1.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

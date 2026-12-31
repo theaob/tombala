@@ -229,6 +229,10 @@ function receive(msg: ServerMessage) {
       setTimeout(() => set({ reactions: state.reactions.filter((r) => r.id !== reaction.id) }), 3_000);
       return;
     }
+    case 'stakes-changed':
+      return toast(msg.staked ? 'Oyun paralı: fiyata bak, kartını al.' : 'Artık parasız oynanıyor.');
+    case 'cancelled':
+      return toast(msg.refunded ? 'Oyun iptal edildi, kart paraları iade edildi.' : 'Oyun iptal edildi.');
     case 'left':
       forgetRoom();
       if (msg.reason === 'kicked') toast('Oda sahibi seni odadan çıkardı.');

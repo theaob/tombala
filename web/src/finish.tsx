@@ -1,5 +1,6 @@
 import type { Prize, RoomView } from '../../shared/protocol.ts';
 import { EmojiBar } from './game.tsx';
+import { LedgerTable, money } from './money.tsx';
 import { CardView } from './pieces.tsx';
 import { PRIZE_NAMES, send } from './store.ts';
 
@@ -7,12 +8,18 @@ const list = new Intl.ListFormat('tr', { type: 'conjunction' });
 
 export function FinishScreen({ room }: { room: RoomView }) {
   const { winners } = room.prizes.tombala;
-  const names = (prize: Prize) => list.format(room.prizes[prize].winners.map((w) => w.name)) || 'Kimse almadı';
+  const names = (prize: Prize) => {
+    const { winners, shares } = room.prizes[prize];
+    if (!winners.length) return room.stakes ? 'Kimse almadı, payı Tombala’ya eklendi' : 'Kimse almadı';
+    return list.format(winners.map((w, i) => (room.stakes ? `${w.name} ${money(shares[i]!)}` : w.name)));
+  };
   return (
     <main class="finish">
       <h1>Tombala!</h1>
       <p class="winner">{names('tombala')}</p>
-      <p>{room.drawn.length} sayıda tamamladı.</p>
+      <p>
+        {room.drawn.length} sayıda tamamladı{room.stakes && `, kasa ${money(room.pot)}`}.
+      </p>
       {winners.map((w) => (
         <CardView key={w.playerId} card={w.card} marks={w.marks} label={`${w.name}, kazanan kart`} />
       ))}
@@ -24,6 +31,7 @@ export function FinishScreen({ room }: { room: RoomView }) {
           </div>
         ))}
       </dl>
+      <LedgerTable room={room} />
       {room.hostId === room.you.id ? (
         <button type="button" class="primary" onClick={() => send({ t: 'again' })}>
           Yeni oyun

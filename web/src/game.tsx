@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { EMOJIS, MAX_INTERVAL_MS, MAX_NUMBER, MIN_INTERVAL_MS, PRIZES, type RoomView } from '../../shared/protocol.ts';
+import { money } from './money.tsx';
 import { Bag, CardView, Disc } from './pieces.tsx';
 import { mark, PRIZE_NAMES, send, toast, useSecondsLeft } from './store.ts';
 
@@ -36,7 +37,7 @@ export function GameScreen({ room, at }: { room: RoomView; at: number }) {
               ))}
           </div>
           <span class="count">
-            {drawn.length}/{MAX_NUMBER}
+            {room.stakes && <b>Kasa {money(room.pot)}</b>} {drawn.length}/{MAX_NUMBER}
           </span>
         </div>
         <p class="sr" aria-live="polite">
@@ -51,7 +52,7 @@ export function GameScreen({ room, at }: { room: RoomView; at: number }) {
       </section>
 
       <section class="cards">
-        {you.spectator && <p class="note">Bu oyunu izliyorsun. Yeni oyunda sana da kart verilecek.</p>}
+        {you.spectator && <p class="note">Bu oyunu izliyorsun. {room.stakes ? 'Yeni oyunda kart alabilirsin.' : 'Yeni oyunda sana da kart verilecek.'}</p>}
         {you.cards.map((card, i) => (
           <CardView
             key={i}
@@ -75,6 +76,11 @@ export function GameScreen({ room, at }: { room: RoomView; at: number }) {
             ))}
           </ol>
         </details>
+        {room.hostId === you.id && !room.prizes.tombala.winners.length && (
+          <button type="button" class="quiet" onClick={() => cancel(room)}>
+            Oyunu iptal et
+          </button>
+        )}
       </aside>
 
       <footer class="dock">
@@ -83,6 +89,13 @@ export function GameScreen({ room, at }: { room: RoomView; at: number }) {
       </footer>
     </main>
   );
+}
+
+function cancel(room: RoomView) {
+  const text = room.stakes
+    ? 'Oyun iptal edilsin mi? Kart paraları iade edilir, çinkolar sayılmaz.'
+    : 'Oyun iptal edilsin mi? Herkes masaya döner.';
+  if (confirm(text)) send({ t: 'cancel' });
 }
 
 function HostControls({ room, at }: { room: RoomView; at: number }) {
@@ -128,9 +141,10 @@ function Claims({ room, at }: { room: RoomView; at: number }) {
   return (
     <div class="claims">
       {PRIZES.map((prize) => {
-        const { winners, open } = room.prizes[prize];
+        const { winners, open, amount } = room.prizes[prize];
         const mine = winners.some((w) => w.playerId === room.you.id);
         const names = winners.map((w) => w.name).join(', ');
+        const note = names || (locked > 0 ? `${locked} sn bekle` : room.stakes ? money(amount) : '');
         return (
           <button
             type="button"
@@ -140,7 +154,7 @@ function Claims({ room, at }: { room: RoomView; at: number }) {
             onClick={() => send({ t: 'claim', prize })}
           >
             <b>{PRIZE_NAMES[prize]}</b>
-            {(names || locked > 0) && <small>{names || `${locked} sn bekle`}</small>}
+            {note && <small>{note}</small>}
           </button>
         );
       })}

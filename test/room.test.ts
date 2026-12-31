@@ -73,17 +73,15 @@ describe('lobby', () => {
     expect(cleanName('  çok \n uzun bir isim yazdım ')).toBe('çok uzun bir isi');
   });
 
-  it('changes and rerolls cards only before the game', () => {
+  it('gives everyone exactly one card when playing for fun', () => {
     const [host] = table('A');
     host!.say({ t: 'cards', count: 3 });
     const before = host!.room.you.cards;
-    expect(before).toHaveLength(3);
+    expect(before).toHaveLength(1);
     host!.say({ t: 'reroll' });
+    expect(host!.room.you.cards).toHaveLength(1);
     expect(host!.room.you.cards).not.toEqual(before);
-    host!.say({ t: 'cards', count: 4 });
-    expect(host!.room.you.cards).toHaveLength(3);
-    host!.say({ t: 'start' }).say({ t: 'cards', count: 1 });
-    expect(host!.room.you.cards).toHaveLength(3);
+    expect(host!.room).toMatchObject({ stakes: null, pot: 0, ledger: [] });
   });
 
   it('only lets the host run the game', () => {
@@ -194,6 +192,80 @@ describe('claims', () => {
     a!.say({ t: 'again' });
     expect(late.room).toMatchObject({ phase: 'lobby', round: 2, drawn: [], you: { spectator: false } });
     expect(late.room.you.cards).toHaveLength(1);
+  });
+});
+
+describe('stakes', () => {
+  const stakes = { price: 10, cinko1: 20, cinko2: 30 };
+  function stakedTable(counts: number[]) {
+    const players = table(...counts.map((_, i) => 'ABCDE'[i]!));
+    players[0]!.say({ t: 'stakes', stakes });
+    players.forEach((p, i) => p.say({ t: 'cards', count: counts[i]! }));
+    return players;
+  }
+  const paidAndWon = (c: Client) => Object.fromEntries(c.room.ledger.map((r) => [r.name, [r.paid, r.won]]));
+
+  it('charges only for bought cards, and those without watch', () => {
+    const [a, b, c] = stakedTable([1, 6, 0]);
+    expect(a!.room).toMatchObject({ stakes, pot: 7_000, ledger: [] });
+    a!.say({ t: 'start' });
+    expect(a!.room.pot).toBe(7_000);
+    expect(b!.room.you.cards).toHaveLength(6);
+    expect(c!.room.you).toMatchObject({ spectator: true, cards: [] });
+    expect(a!.room.prizes).toMatchObject({ cinko1: { amount: 1_400 }, cinko2: { amount: 2_100 }, tombala: { amount: 3_500 } });
+    b!.say({ t: 'cards', count: 1 }).say({ t: 'stakes', stakes: null });
+    expect(b!.room).toMatchObject({ stakes, pot: 7_000 });
+  });
+
+  it('needs two buyers, a host and sensible terms', () => {
+    const [a, b] = stakedTable([2, 0]);
+    a!.say({ t: 'start' });
+    expect(a!.room.phase).toBe('lobby');
+    b!.say({ t: 'stakes', stakes: null }).say({ t: 'cards', count: 7 }).say({ t: 'cards', count: -1 });
+    for (const bad of [{ ...stakes, price: 0 }, { ...stakes, price: 1.5 }, { ...stakes, cinko1: 70 }, { price: 5 }, 'x', undefined]) {
+      a!.say({ t: 'stakes', stakes: bad } as ClientMessage);
+    }
+    expect(a!.room).toMatchObject({ stakes, pot: 2_000 });
+  });
+
+  it('hands cards back when the terms change', () => {
+    const [a, b] = stakedTable([2, 3]);
+    a!.say({ t: 'stakes', stakes: { ...stakes, price: 50 } });
+    expect(b!.room).toMatchObject({ pot: 0, you: { cards: [] } });
+    a!.say({ t: 'stakes', stakes: null });
+    expect(b!.room.you.cards).toHaveLength(1);
+  });
+
+  it('pays out, splits ties, and keeps the accounts over rounds', () => {
+    const [a, b, c] = stakedTable([1, 1, 1]);
+    a!.say({ t: 'start' });
+    drawUntil(a!, () => [a!, b!, c!].every((p) => p.rows() === 3));
+    for (const p of [a!, b!, c!]) p.markAll().say({ t: 'claim', prize: 'cinko1' });
+    a!.say({ t: 'claim', prize: 'cinko2' }).say({ t: 'claim', prize: 'tombala' });
+    b!.say({ t: 'claim', prize: 'tombala' });
+    c!.say({ t: 'leave' });
+    vi.advanceTimersByTime(WIN_HOLD_MS);
+    // Pot 30: Çinkos 6 and 9, Tombala 15.
+    expect(paidAndWon(a!)).toEqual({ A: [1_000, 200 + 900 + 750], B: [1_000, 200 + 750], C: [1_000, 200] });
+    a!.say({ t: 'again' });
+    expect(a!.room).toMatchObject({ pot: 0, stakes, you: { cards: [] } });
+    for (const p of [a!, b!]) p.say({ t: 'cards', count: 2 });
+    a!.say({ t: 'start' }).say({ t: 'cancel' });
+    expect(a!.room.phase).toBe('lobby');
+    expect(paidAndWon(b!).B).toEqual([1_000, 950]);
+    // Someone new cannot be mistaken for C.
+    const d = new Client(lobby).say({ t: 'join', code: a!.session.code, name: 'C' });
+    expect(d.room.players.at(-1)!.name).toBe('C 2');
+  });
+
+  it('adds an unclaimed Çinko to Tombala', () => {
+    const [a, b] = stakedTable([1, 1]);
+    a!.say({ t: 'start' });
+    drawUntil(a!, () => b!.rows() === 3);
+    b!.markAll().say({ t: 'claim', prize: 'tombala' });
+    vi.advanceTimersByTime(WIN_HOLD_MS);
+    expect(a!.room.prizes).toMatchObject({ cinko1: { amount: 0 }, cinko2: { amount: 0 }, tombala: { amount: 2_000, shares: [2_000] } });
+    expect(paidAndWon(a!)).toEqual({ A: [1_000, 0], B: [1_000, 2_000] });
   });
 });
 

@@ -8,6 +8,7 @@ import {
   MAX_CARDS,
   MAX_INTERVAL_MS,
   MAX_NUMBER,
+  MIN_BUYERS,
   MIN_INTERVAL_MS,
   NUMBERS_PER_CARD,
   type Phase,
@@ -17,9 +18,12 @@ import {
   ROWS_NEEDED,
   type RoomView,
   type ServerMessage,
+  type Stakes,
+  type WinnerAmounts,
   type Winner,
 } from '../shared/protocol.ts';
 import { completedRows, generateGrid, gridNumbers, range, shuffle } from './cards.ts';
+import { Accounts, parseStakes, settle, splitPot } from './stakes.ts';
 
 export const MAX_PLAYERS = 60;
 /** Shortest gap between two draws, so each number gets its moment. */
@@ -73,6 +77,12 @@ export class Room {
   private bag: number[] = [];
   drawn: number[] = [];
   private prizes = freshPrizes();
+  private stakes: Stakes | null = null;
+  /** Fixed when the game starts, so it survives buyers leaving. In kuruş. */
+  private pot = 0;
+  /** What each buyer paid this round, to refund a cancelled game. */
+  private purchases: { player: Player; paid: number }[] = [];
+  private readonly accounts = new Accounts();
   auto = false;
   intervalMs = 5_000;
   private holdUntil = 0;
@@ -107,7 +117,7 @@ export class Room {
       reactBudget: 5,
       reactAt: Date.now(),
     };
-    if (!player.spectator) this.deal(player, 1);
+    if (!player.spectator) this.deal(player, this.freeCards());
     this.players.set(player.id, player);
     if (!this.hostId) this.hostId = player.id;
     send({ t: 'joined', code: this.code, token: player.token });
@@ -173,7 +183,9 @@ export class Room {
   }
 
   private uniqueName(name: string): string {
-    const taken = new Set([...this.players.values()].map((p) => p.name.toLocaleLowerCase('tr')));
+    // Names in the accounts stay reserved, so a line there always means one person.
+    const names = [...this.accounts.names(), ...[...this.players.values()].map((p) => p.name)];
+    const taken = new Set(names.map((n) => n.toLocaleLowerCase('tr')));
     let candidate = name;
     for (let i = 2; taken.has(candidate.toLocaleLowerCase('tr')); i++) candidate = `${name} ${i}`;
     return candidate;
@@ -187,8 +199,12 @@ export class Room {
     switch (msg.t) {
       case 'leave':
         return this.remove(player, 'left');
+      case 'stakes':
+        if (isHost && this.phase === 'lobby') this.setStakes(msg.stakes);
+        return;
       case 'cards':
-        if (this.phase !== 'lobby' || !Number.isInteger(msg.count) || msg.count < 1 || msg.count > MAX_CARDS) return;
+        if (this.phase !== 'lobby' || !this.stakes) return;
+        if (!Number.isInteger(msg.count) || msg.count < 0 || msg.count > MAX_CARDS) return;
         this.deal(player, msg.count);
         return this.pushState();
       case 'reroll':
@@ -219,6 +235,9 @@ export class Room {
       case 'again':
         if (isHost && this.phase === 'finished') this.toLobby();
         return;
+      case 'cancel':
+        if (isHost) this.cancel();
+        return;
     }
   }
 
@@ -232,7 +251,33 @@ export class Room {
     player.marks = player.cards.map(() => new Set<number>());
   }
 
+  /** One card for everyone when playing for fun; with money, cards are only ever bought. */
+  private freeCards(): number {
+    return this.stakes ? 0 : 1;
+  }
+
+  /** New terms: nobody is held to cards they took under the old ones. */
+  private setStakes(raw: unknown) {
+    const stakes = raw === null ? null : parseStakes(raw);
+    if (raw !== null && !stakes) return;
+    if (JSON.stringify(stakes) === JSON.stringify(this.stakes)) return;
+    this.stakes = stakes;
+    for (const p of this.players.values()) this.deal(p, this.freeCards());
+    this.broadcast({ t: 'stakes-changed', staked: stakes !== null });
+    this.pushState();
+  }
+
+  private priceOf(player: Player): number {
+    return this.stakes ? player.cards.length * this.stakes.price * 100 : 0;
+  }
+
   private start() {
+    const buyers = [...this.players.values()].filter((p) => p.cards.length);
+    if (this.stakes && buyers.length < MIN_BUYERS) return;
+    for (const p of this.players.values()) p.spectator = !p.cards.length;
+    this.purchases = this.stakes ? buyers.map((player) => ({ player, paid: this.priceOf(player) })) : [];
+    for (const { player, paid } of this.purchases) this.accounts.add(player, { paid });
+    this.pot = this.purchases.reduce((sum, p) => sum + p.paid, 0);
     this.phase = 'playing';
     this.bag = shuffle(range(1, MAX_NUMBER));
     this.drawn = [];
@@ -242,18 +287,28 @@ export class Room {
     this.pushState();
   }
 
+  /** Calls the game off and takes the round's payments back out of the accounts. */
+  private cancel() {
+    if (this.phase !== 'playing' || this.prizes.tombala.winners.length) return;
+    for (const { player, paid } of this.purchases) this.accounts.add(player, { paid: -paid });
+    this.broadcast({ t: 'cancelled', refunded: this.pot > 0 });
+    this.toLobby();
+  }
+
   private toLobby() {
     clearTimeout(this.gameTimer);
     this.phase = 'lobby';
     this.round++;
     this.drawn = [];
     this.prizes = freshPrizes();
+    this.pot = 0;
+    this.purchases = [];
     this.auto = false;
     this.nextDrawAt = null;
     for (const p of this.players.values()) {
       p.spectator = false;
       p.lockedUntil = 0;
-      this.deal(p, Math.max(1, p.cards.length), true);
+      this.deal(p, this.freeCards(), true);
     }
     this.pushState();
   }
@@ -292,6 +347,12 @@ export class Room {
   }
 
   private finish() {
+    const shares = this.shares();
+    for (const prize of PRIZES) {
+      this.prizes[prize].winners.forEach((w, i) =>
+        this.accounts.add({ id: w.playerId, name: w.name, color: w.color }, { won: shares[prize][i]! }),
+      );
+    }
     this.phase = 'finished';
     this.auto = false;
     this.nextDrawAt = null;
@@ -359,6 +420,13 @@ export class Room {
     this.broadcast({ t: 'react', playerId: player.id, name: player.name, color: player.color, emoji });
   }
 
+  /** What every winner so far would get if the game ended now. */
+  private shares(): WinnerAmounts {
+    if (!this.stakes) return { cinko1: [], cinko2: [], tombala: [] };
+    const count = (prize: Prize) => this.prizes[prize].winners.length;
+    return settle(this.pot, this.stakes, { cinko1: count('cinko1'), cinko2: count('cinko2'), tombala: count('tombala') });
+  }
+
   // ---- Output --------------------------------------------------------------
 
   private error(player: Player, code: ErrorCode) {
@@ -383,7 +451,18 @@ export class Room {
 
   private sharedView(): Omit<RoomView, 'you'> {
     const now = Date.now();
-    const prize = (id: Prize): PrizeView => ({ winners: this.prizes[id].winners, open: this.isOpen(id) });
+    const shares = this.shares();
+    const amounts = this.stakes ? splitPot(this.pot, this.stakes) : { cinko1: 0, cinko2: 0, tombala: 0 };
+    const prize = (id: Prize): PrizeView => ({
+      winners: this.prizes[id].winners,
+      open: this.isOpen(id),
+      // Until the end, show the plain split: an unclaimed Çinko can still be won.
+      amount: this.phase === 'finished' && this.stakes ? shares[id].reduce((a, b) => a + b, 0) : amounts[id],
+      shares: shares[id],
+    });
+    // Before the start the pot is what has been bought so far.
+    const pot =
+      this.phase === 'lobby' ? [...this.players.values()].reduce((sum, p) => sum + this.priceOf(p), 0) : this.pot;
     return {
       code: this.code,
       phase: this.phase,
@@ -395,9 +474,13 @@ export class Room {
         color: p.color,
         online: p.send !== null,
         spectator: p.spectator,
+        cardCount: p.cards.length,
         left: NUMBERS_PER_CARD - Math.max(0, ...p.marks.map((m) => m.size)),
         tombalas: p.tombalas,
       })),
+      stakes: this.stakes,
+      pot,
+      ledger: this.phase === 'playing' ? [] : this.accounts.view(),
       drawn: this.drawn,
       auto: this.auto,
       intervalMs: this.intervalMs,

@@ -15,7 +15,9 @@ Then open `http://<server>:3000`. There is a `compose.yaml` too.
 | `PORT` | `3000` | Port inside the container |
 | `MAX_ROOMS` | `500` | Rooms open at the same time |
 
-Rooms live in memory: a restart ends running games, and the app must run as a **single instance**.
+The app only keeps the accounts. It never handles payments: players settle up among themselves.
+
+Rooms live in memory: a restart ends running games and clears the accounts, and the app must run as a **single instance**.
 
 ### Behind a reverse proxy
 
@@ -29,11 +31,13 @@ tombala.example.com {
 
 ## Rules
 
-- A card has 3 rows with 5 numbers each, from 1 to 90. Everyone plays with 1 to 3 cards.
+- A card has 3 rows with 5 numbers each, from 1 to 90. Without money, everyone plays with one card.
+- **Staked rooms:** the host can set a card price and how the pot is split (by default 20% 1. Çinko, 30% 2. Çinko, 50% Tombala). Players then buy up to 6 cards each round; whoever buys none watches.
 - The host draws by hand or switches on automatic drawing (every 3 to 15 seconds).
 - Players cover drawn numbers themselves, then claim: **1. Çinko** (one full row), **2. Çinko** (two full rows on one card), **Tombala** (the full card).
 - The server checks every claim. A false one is announced and blocks that player's claims for 8 seconds.
 - After a win, drawing pauses for 8 seconds. Until the next number, anyone else who has it can claim and share the prize.
+- Winnings are worked out automatically. Ties split a prize equally, and a Çinko nobody claimed is added to Tombala. A running account shows what everyone paid and won in the room; a cancelled game is refunded there.
 - Whoever joins mid-game watches and gets a card in the next round.
 - If the host is gone for 20 seconds, another player takes over. Reloading or losing the connection keeps your seat, cards and marks.
 

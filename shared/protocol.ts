@@ -11,7 +11,12 @@ export const MAX_CARDS = 6;
 export const MAX_CARD_PRICE = 10_000;
 export const MIN_BUYERS = 2;
 export const MAX_NAME_LENGTH = 16;
-export const CARD_COLORS = 8;
+/**
+ * Six clearly different hues, each in two shades: colours n and n + 6 are related.
+ * The colours themselves are .c0 to .c11 in style.css.
+ */
+export const CARD_HUES = 6;
+export const CARD_COLORS = CARD_HUES * 2;
 
 export const CODE_LENGTH = 4;
 /** No vowels (so no accidental words) and nothing that looks like something else. */

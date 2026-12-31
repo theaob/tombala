@@ -1,6 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import {
   CARD_COLORS,
+  CARD_HUES,
   type Card,
   type ClientMessage,
   EMOJIS,
@@ -244,10 +245,12 @@ export class Room {
   // ---- The game ------------------------------------------------------------
 
   private deal(player: Player, count: number, fresh = false) {
-    const keep = fresh ? [] : player.cards.slice(0, count);
-    player.cards = range(0, count - 1).map(
-      (i) => keep[i] ?? { color: (player.color + i * 3) % CARD_COLORS, grid: generateGrid() },
-    );
+    const before = player.cards;
+    const hand = fresh ? [] : before.slice(0, count);
+    while (hand.length < count) {
+      hand.push({ color: this.cardColor(player, hand, before[hand.length]?.color), grid: generateGrid() });
+    }
+    player.cards = hand;
     player.marks = player.cards.map(() => new Set<number>());
   }
 
@@ -269,6 +272,22 @@ export class Room {
 
   private priceOf(player: Player): number {
     return this.stakes ? player.cards.length * this.stakes.price * 100 : 0;
+  }
+
+  /**
+   * A colour that stands apart from the rest of the hand, differs from the card it
+   * replaces, and is as rare as possible at the table, in that order.
+   */
+  private cardColor(player: Player, hand: Card[], replaced: number | undefined): number {
+    const others = [...this.players.values()].filter((p) => p !== player).flatMap((p) => p.cards);
+    const cost = (color: number) =>
+      hand.filter((c) => c.color % CARD_HUES === color % CARD_HUES).length * 1_000_000 +
+      (color === replaced ? 10_000 : 0) +
+      others.filter((c) => c.color === color).length;
+    const costs = range(0, CARD_COLORS - 1).map(cost);
+    const cheapest = Math.min(...costs);
+    const best = range(0, CARD_COLORS - 1).filter((c) => costs[c] === cheapest);
+    return best[randomInt(best.length)]!;
   }
 
   private start() {
@@ -305,6 +324,7 @@ export class Room {
     this.purchases = [];
     this.auto = false;
     this.nextDrawAt = null;
+    for (const p of this.players.values()) p.cards = [];
     for (const p of this.players.values()) {
       p.spectator = false;
       p.lockedUntil = 0;

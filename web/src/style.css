@@ -16,14 +16,19 @@
   --display: 'Paytone One', 'Arial Black', sans-serif;
   --body: 'Onest Variable', system-ui, sans-serif;
 }
+/* Card and player colours: n and n + 6 are two shades of one hue (see CARD_HUES). */
 .c0 { --c: #d3303c; }
 .c1 { --c: #2563b8; }
 .c2 { --c: #23824a; }
 .c3 { --c: #d4600f; }
 .c4 { --c: #7a3fa0; }
 .c5 { --c: #0d7f89; }
-.c6 { --c: #c93a80; }
-.c7 { --c: #8c6a06; }
+.c6 { --c: #d0438a; }
+.c7 { --c: #1b2f6b; }
+.c8 { --c: #66781a; }
+.c9 { --c: #7a4a22; }
+.c10 { --c: #4e1c52; }
+.c11 { --c: #56656f; }
 
 * { box-sizing: border-box; min-width: 0; }
 html, body, #app { height: 100%; }

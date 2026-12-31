@@ -195,6 +195,33 @@ describe('claims', () => {
   });
 });
 
+describe('card colours', () => {
+  const colors = (c: Client) => c.room.you.cards.map((card) => card.color);
+
+  it('gives a hand six different hues, and a swapped card a new colour', () => {
+    const [a] = table('A');
+    a!.say({ t: 'stakes', stakes: { price: 1, cinko1: 20, cinko2: 30 } });
+    for (let i = 0; i < 50; i++) {
+      a!.say({ t: 'cards', count: 6 });
+      const before = colors(a!);
+      expect(new Set(before.map((c) => c % 6)).size).toBe(6);
+      a!.say({ t: 'reroll' });
+      const after = colors(a!);
+      expect(new Set(after.map((c) => c % 6)).size).toBe(6);
+      after.forEach((c, j) => expect(c).not.toBe(before[j]));
+      a!.say({ t: 'cards', count: 0 });
+    }
+  });
+
+  it('repeats no colour at the table for the first twelve cards, in every round', () => {
+    const players = table(...'ABCDEFGHIJKL');
+    const all = () => new Set(players.map((p) => colors(p)[0])).size;
+    expect(all()).toBe(12);
+    players[0]!.say({ t: 'start' }).say({ t: 'cancel' });
+    expect(all()).toBe(12);
+  });
+});
+
 describe('stakes', () => {
   const stakes = { price: 10, cinko1: 20, cinko2: 30 };
   function stakedTable(counts: number[]) {

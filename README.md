@@ -39,6 +39,7 @@ tombala.example.com {
 - After a win, drawing pauses for 8 seconds. Until the next number, anyone else who has it can claim and share the prize.
 - Winnings are worked out automatically. Ties split a prize equally, and a Çinko nobody claimed is added to Tombala. A running account shows what everyone paid and won in the room; a cancelled game is refunded there.
 - Whoever joins mid-game watches and gets a card in the next round.
+- Everyone in the room, watchers included, can send emoji reactions and use the chat. The last 50 messages are kept while the room exists.
 - If the host is gone for 20 seconds, another player takes over. Reloading or losing the connection keeps your seat, cards and marks.
 
 ## Development

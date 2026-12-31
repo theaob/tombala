@@ -3,6 +3,7 @@ import { type RawData, type WebSocket, WebSocketServer } from 'ws';
 import { type ClientMessage, CLOSE_REPLACED } from '../shared/protocol.ts';
 import { type Connection, Lobby } from './lobby.ts';
 import { staticFiles } from './static.ts';
+import { TokenBucket } from './text.ts';
 
 const HEARTBEAT_MS = 25_000;
 const SWEEP_MS = 5_000;
@@ -21,7 +22,7 @@ export function createApp(options: { webDir?: string; maxRooms?: number }) {
     }
   });
 
-  const wss = new WebSocketServer({ server: http, path: '/ws', maxPayload: 1024 });
+  const wss = new WebSocketServer({ server: http, path: '/ws', maxPayload: 2048 });
   const alive = new WeakSet<WebSocket>();
 
   wss.on('connection', (ws) => {
@@ -34,22 +35,17 @@ export function createApp(options: { webDir?: string; maxRooms?: number }) {
     };
 
     // Token bucket per connection. Entering a room costs more, so codes cannot be guessed in bulk.
-    let budget = 40;
-    let last = Date.now();
+    const budget = new TokenBucket(40, 15);
     ws.on('pong', () => alive.add(ws));
     ws.on('error', () => ws.terminate());
     ws.on('close', () => lobby.closed(conn));
     ws.on('message', (data: RawData, isBinary) => {
       alive.add(ws);
-      const now = Date.now();
-      budget = Math.min(40, budget + ((now - last) / 1000) * 15);
-      last = now;
       if (isBinary) return;
       const msg = parse(data);
       if (!msg) return;
       const cost = msg.t === 'create' || msg.t === 'join' || msg.t === 'resume' ? 8 : 1;
-      if (budget < cost) return conn.send({ t: 'error', code: 'slow-down' });
-      budget -= cost;
+      if (!budget.take(cost)) return conn.send({ t: 'error', code: 'slow-down' });
       lobby.receive(conn, msg);
     });
   });

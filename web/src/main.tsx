@@ -3,14 +3,16 @@ import '@fontsource/paytone-one/latin-ext.css';
 import '@fontsource-variable/onest/wght.css';
 import './style.css';
 import { render } from 'preact';
+import { ChatWindow } from './chat.tsx';
 import { FinishScreen } from './finish.tsx';
 import { GameScreen } from './game.tsx';
 import { Home } from './home.tsx';
 import { LobbyScreen } from './lobby.tsx';
-import { connect, send, setSound, useStore } from './store.ts';
+import { connect, send, setChatOpen, setSound, useStore } from './store.ts';
 
 function App() {
-  const { status, room, at, resuming, toasts, reactions, banner, sound } = useStore();
+  const { status, room, at, resuming, toasts, reactions, banner, sound, chat, chatOpen, chatRead } = useStore();
+  const unread = chat.filter((m) => m.id > chatRead && m.playerId !== room?.you.id).length;
 
   if (status === 'replaced') {
     return (
@@ -32,7 +34,16 @@ function App() {
       {room && (
         <header class="top">
           <strong>Tombala</strong>
-          <span>Oda {room.code}</span>
+          <span class="room-code">Oda {room.code}</span>
+          <button type="button" class="chat-toggle" aria-expanded={chatOpen} onClick={() => setChatOpen(!chatOpen)}>
+            Sohbet
+            {unread > 0 && (
+              <em>
+                {unread > 9 ? '9+' : unread}
+                <span class="sr"> yeni mesaj</span>
+              </em>
+            )}
+          </button>
           <button type="button" aria-pressed={sound} onClick={() => setSound(!sound)}>
             {sound ? 'Ses açık' : 'Ses kapalı'}
           </button>
@@ -56,6 +67,8 @@ function App() {
       ) : (
         <Home online={status === 'online'} />
       )}
+
+      {room && chatOpen && <ChatWindow room={room} messages={chat} />}
 
       {status === 'connecting' && at > 0 && (
         <p class="reconnecting" role="status">

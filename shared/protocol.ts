@@ -11,6 +11,7 @@ export const MAX_CARDS = 6;
 export const MAX_CARD_PRICE = 10_000;
 export const MIN_BUYERS = 2;
 export const MAX_NAME_LENGTH = 16;
+export const MAX_CHAT_LENGTH = 200;
 /**
  * Six clearly different hues, each in two shades: colours n and n + 6 are related.
  * The colours themselves are .c0 to .c11 in style.css.
@@ -106,6 +107,15 @@ export interface SelfView {
   lockedMs: number;
 }
 
+export interface ChatMessage {
+  /** Counts up within a room. */
+  id: number;
+  playerId: string;
+  name: string;
+  color: number;
+  text: string;
+}
+
 export interface RoomView {
   code: string;
   phase: Phase;
@@ -143,6 +153,7 @@ export type ClientMessage =
   | { t: 'mark'; card: number; n: number }
   | { t: 'claim'; prize: Prize }
   | { t: 'react'; emoji: string }
+  | { t: 'chat'; text: string }
   | { t: 'kick'; id: string }
   | { t: 'again' }
   | { t: 'cancel' }
@@ -159,7 +170,9 @@ export type ErrorCode =
   | 'locked';
 
 export type ServerMessage =
-  | { t: 'joined'; code: string; token: string }
+  /** `chat` holds the latest messages, oldest first. */
+  | { t: 'joined'; code: string; token: string; chat: ChatMessage[] }
+  | { t: 'chat'; message: ChatMessage }
   | { t: 'state'; room: RoomView }
   | { t: 'win'; prize: Prize; playerId: string; name: string }
   | { t: 'false-claim'; prize: Prize; playerId: string; name: string }

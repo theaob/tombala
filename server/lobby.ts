@@ -1,14 +1,9 @@
 import { randomInt } from 'node:crypto';
-import { type ClientMessage, CODE_ALPHABET, CODE_LENGTH, MAX_NAME_LENGTH, type ServerMessage } from '../shared/protocol.ts';
+import { type ClientMessage, CODE_ALPHABET, CODE_LENGTH, type ServerMessage } from '../shared/protocol.ts';
 import { type Player, Room, type Send } from './room.ts';
+import { cleanName } from './text.ts';
 
 const ROOM_IDLE_MS = 30 * 60_000;
-
-export function cleanName(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
-  const flat = raw.normalize('NFC').replace(/[\p{C}\s]+/gu, ' ').trim();
-  return [...flat].slice(0, MAX_NAME_LENGTH).join('').trim();
-}
 
 /** One browser connection: at most one seat, in one room. */
 export interface Connection {

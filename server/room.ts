@@ -3,6 +3,7 @@ import {
   CARD_COLORS,
   CARD_HUES,
   type Card,
+  type ChatMessage,
   type ClientMessage,
   EMOJIS,
   type ErrorCode,
@@ -24,6 +25,7 @@ import {
   type Winner,
 } from '../shared/protocol.ts';
 import { completedRows, generateGrid, gridNumbers, range, shuffle } from './cards.ts';
+import { cleanChat, TokenBucket } from './text.ts';
 import { Accounts, parseStakes, settle, splitPot } from './stakes.ts';
 
 export const MAX_PLAYERS = 60;
@@ -36,6 +38,8 @@ export const FALSE_CLAIM_LOCK_MS = 8_000;
 export const HOST_GRACE_MS = 20_000;
 /** How long a disconnected player keeps a seat outside a running game. */
 export const SEAT_GRACE_MS = 120_000;
+/** Messages kept for people who join or come back. */
+export const CHAT_HISTORY = 50;
 const STATE_THROTTLE_MS = 60;
 
 export type Send = (msg: ServerMessage) => void;
@@ -52,8 +56,8 @@ interface Player {
   marks: Set<number>[];
   lockedUntil: number;
   tombalas: number;
-  reactBudget: number;
-  reactAt: number;
+  reactions: TokenBucket;
+  messages: TokenBucket;
 }
 
 interface PrizeState {
@@ -84,6 +88,8 @@ export class Room {
   /** What each buyer paid this round, to refund a cancelled game. */
   private purchases: { player: Player; paid: number }[] = [];
   private readonly accounts = new Accounts();
+  private chat: ChatMessage[] = [];
+  private nextChatId = 1;
   auto = false;
   intervalMs = 5_000;
   private holdUntil = 0;
@@ -115,13 +121,13 @@ export class Room {
       marks: [],
       lockedUntil: 0,
       tombalas: 0,
-      reactBudget: 5,
-      reactAt: Date.now(),
+      reactions: new TokenBucket(5, 2),
+      messages: new TokenBucket(6, 1),
     };
     if (!player.spectator) this.deal(player, this.freeCards());
     this.players.set(player.id, player);
     if (!this.hostId) this.hostId = player.id;
-    send({ t: 'joined', code: this.code, token: player.token });
+    send({ t: 'joined', code: this.code, token: player.token, chat: this.chat });
     this.pushState();
     return player;
   }
@@ -133,7 +139,7 @@ export class Room {
   resume(player: Player, send: Send) {
     player.send = send;
     player.offlineSince = 0;
-    send({ t: 'joined', code: this.code, token: player.token });
+    send({ t: 'joined', code: this.code, token: player.token, chat: this.chat });
     if (!this.players.get(this.hostId)?.send) this.sweep(Date.now());
     this.pushState();
   }
@@ -228,6 +234,8 @@ export class Room {
         return;
       case 'react':
         return this.react(player, msg.emoji);
+      case 'chat':
+        return this.say(player, msg.text);
       case 'kick': {
         const target = this.players.get(String(msg.id));
         if (isHost && target && target !== player) this.remove(target, 'kicked');
@@ -336,7 +344,12 @@ export class Room {
   draw() {
     if (this.phase !== 'playing' || this.prizes.tombala.winners.length) return;
     const now = Date.now();
-    if (now < this.holdUntil || !this.bag.length) return;
+    if (now < this.holdUntil) {
+      // Timers can fire a moment early. Without a new one, automatic drawing would stop for good.
+      if (this.auto) this.reschedule(0);
+      return;
+    }
+    if (!this.bag.length) return;
     this.drawn.push(this.bag.pop()!);
     this.holdUntil = now + DRAW_HOLD_MS;
     this.reschedule();
@@ -431,12 +444,7 @@ export class Room {
 
   private react(player: Player, emoji: string) {
     if (!(EMOJIS as readonly string[]).includes(emoji)) return;
-    // Token bucket: bursts of 5, then 2 a second.
-    const now = Date.now();
-    player.reactBudget = Math.min(5, player.reactBudget + ((now - player.reactAt) / 1000) * 2);
-    player.reactAt = now;
-    if (player.reactBudget < 1) return;
-    player.reactBudget--;
+    if (!player.reactions.take()) return;
     this.broadcast({ t: 'react', playerId: player.id, name: player.name, color: player.color, emoji });
   }
 
@@ -445,6 +453,15 @@ export class Room {
     if (!this.stakes) return { cinko1: [], cinko2: [], tombala: [] };
     const count = (prize: Prize) => this.prizes[prize].winners.length;
     return settle(this.pot, this.stakes, { cinko1: count('cinko1'), cinko2: count('cinko2'), tombala: count('tombala') });
+  }
+
+  private say(player: Player, raw: unknown) {
+    const text = cleanChat(raw);
+    if (!text) return;
+    if (!player.messages.take()) return this.error(player, 'slow-down');
+    const message = { id: this.nextChatId++, playerId: player.id, name: player.name, color: player.color, text };
+    this.chat = [...this.chat.slice(1 - CHAT_HISTORY), message];
+    this.broadcast({ t: 'chat', message });
   }
 
   // ---- Output --------------------------------------------------------------

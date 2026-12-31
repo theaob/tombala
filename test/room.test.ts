@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { gridNumbers } from '../server/cards.ts';
-import { cleanName, type Connection, Lobby } from '../server/lobby.ts';
-import { DRAW_HOLD_MS, FALSE_CLAIM_LOCK_MS, HOST_GRACE_MS, SEAT_GRACE_MS, WIN_HOLD_MS } from '../server/room.ts';
+import { type Connection, Lobby } from '../server/lobby.ts';
+import { CHAT_HISTORY, DRAW_HOLD_MS, FALSE_CLAIM_LOCK_MS, HOST_GRACE_MS, SEAT_GRACE_MS, WIN_HOLD_MS } from '../server/room.ts';
+import { cleanChat, cleanName } from '../server/text.ts';
 import type { ClientMessage, RoomView, ServerMessage } from '../shared/protocol.ts';
 
 class Client {
@@ -125,6 +126,39 @@ describe('drawing', () => {
     expect(guest!.room.drawn).toHaveLength(4);
     host!.say({ t: 'auto', on: true, intervalMs: 1 });
     expect(guest!.room.intervalMs).toBe(3_000);
+  });
+});
+
+describe('automatic drawing after a win', () => {
+  function winWhileDrawing() {
+    const [a, b] = table('A', 'B');
+    a!.say({ t: 'start' });
+    drawUntil(a!, () => b!.rows() >= 1);
+    b!.markAll();
+    a!.say({ t: 'auto', on: true, intervalMs: 3_000 });
+    b!.say({ t: 'claim', prize: 'cinko1' });
+    expect(a!.all('win')).toHaveLength(1);
+    return { a: a!, before: a!.room.drawn.length };
+  }
+
+  it('goes on after the pause, however many emojis are sent', () => {
+    const { a, before } = winWhileDrawing();
+    for (let ms = 0; ms < WIN_HOLD_MS - 200; ms += 100) {
+      vi.advanceTimersByTime(100);
+      a.say({ t: 'react', emoji: '🎉' });
+    }
+    expect(a.all('state').at(-1)!.room.drawn).toHaveLength(before);
+    vi.advanceTimersByTime(200);
+    expect(a.room.drawn).toHaveLength(before + 1);
+    vi.advanceTimersByTime(3_000);
+    expect(a.room.drawn).toHaveLength(before + 2);
+  });
+
+  it('goes on when the timer fires a moment early', () => {
+    const { a, before } = winWhileDrawing();
+    vi.setSystemTime(Date.now() - 2);
+    vi.advanceTimersByTime(WIN_HOLD_MS + 10);
+    expect(a.room.drawn).toHaveLength(before + 1);
   });
 });
 
@@ -293,6 +327,39 @@ describe('stakes', () => {
     vi.advanceTimersByTime(WIN_HOLD_MS);
     expect(a!.room.prizes).toMatchObject({ cinko1: { amount: 0 }, cinko2: { amount: 0 }, tombala: { amount: 2_000, shares: [2_000] } });
     expect(paidAndWon(a!)).toEqual({ A: [1_000, 0], B: [1_000, 2_000] });
+  });
+});
+
+describe('chat', () => {
+  it('reaches the whole table, and people who join later', () => {
+    const [a, b] = table('Ayşe', 'B');
+    a!.say({ t: 'chat', text: '  Selam\n millet! ' }).say({ t: 'chat', text: '   ' });
+    expect(b!.all('chat').map((m) => m.message)).toMatchObject([{ id: 1, name: 'Ayşe', text: 'Selam millet!' }]);
+    const late = new Client(lobby).say({ t: 'join', code: a!.session.code, name: 'Geç' });
+    expect(late.session.chat).toEqual([a!.all('chat')[0]!.message]);
+    const other = table('X')[0]!;
+    expect(other.session.chat).toEqual([]);
+  });
+
+  it('keeps a limited history and slows down floods', () => {
+    const [a] = table('A');
+    for (let i = 0; i < 20; i++) a!.say({ t: 'chat', text: `${i}` });
+    expect(a!.all('chat')).toHaveLength(6);
+    expect(a!.log.at(-1)).toEqual({ t: 'error', code: 'slow-down' });
+    for (let i = 0; i < CHAT_HISTORY + 5; i++) {
+      vi.advanceTimersByTime(1_000);
+      a!.say({ t: 'chat', text: `n${i}` });
+    }
+    const late = new Client(lobby).say({ t: 'join', code: a!.session.code, name: 'B' });
+    expect(late.session.chat).toHaveLength(CHAT_HISTORY);
+    expect(late.session.chat.at(-1)!.text).toBe(`n${CHAT_HISTORY + 4}`);
+  });
+
+  it('cleans text but keeps combined emojis', () => {
+    expect(cleanChat('👨\u200d👩\u200d👧 ab\u202ecd\u0000')).toBe('👨\u200d👩\u200d👧 ab cd');
+    expect(cleanChat('\u200d\u200b')).toBe('');
+    expect(cleanChat('ş'.repeat(500))).toHaveLength(200);
+    expect(cleanChat({})).toBe('');
   });
 });
 

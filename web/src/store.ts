@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import {
+  type ChatMessage,
   type ClientMessage,
   CLOSE_REPLACED,
   CODE_ALPHABET,
@@ -53,6 +54,10 @@ export interface State {
   reactions: Reaction[];
   banner: Banner | null;
   sound: boolean;
+  chat: ChatMessage[];
+  chatOpen: boolean;
+  /** Id of the newest message that has been on screen. */
+  chatRead: number;
 }
 
 let state: State = {
@@ -64,6 +69,9 @@ let state: State = {
   reactions: [],
   banner: null,
   sound: false,
+  chat: [],
+  chatOpen: false,
+  chatRead: 0,
 };
 const listeners = new Set<() => void>();
 
@@ -200,11 +208,21 @@ window.addEventListener('hashchange', () => {
 function receive(msg: ServerMessage) {
   clearTimeout(probe);
   switch (msg.t) {
-    case 'joined':
+    case 'joined': {
+      const newest = msg.chat.at(-1)?.id ?? 0;
+      // After a reload or on joining, the history is no news. After a dropped connection it may be.
+      set({ chat: msg.chat, chatRead: state.room && !state.chatOpen ? state.chatRead : newest });
       storage.set(msg.code, msg.token);
       history.replaceState(null, '', `#${msg.code}`);
       for (const mark of pendingMarks) send({ t: 'mark', ...mark });
       return;
+    }
+    case 'chat': {
+      const { message } = msg;
+      const seen = state.chatOpen || message.playerId === state.room?.you.id;
+      set({ chat: [...state.chat.slice(-199), message], chatRead: seen ? message.id : state.chatRead });
+      return;
+    }
     case 'state':
       return receiveRoom(msg.room);
     case 'win': {
@@ -272,7 +290,7 @@ function forgetRoom() {
   if (state.room) storage.set(state.room.code, null);
   pendingMarks = [];
   history.replaceState(null, '', location.pathname);
-  set({ room: null, banner: null });
+  set({ room: null, banner: null, chat: [], chatOpen: false, chatRead: 0 });
 }
 
 function showBanner(prize: Prize, names: string[]) {
@@ -293,6 +311,10 @@ export function toast(text: string) {
 export function setSound(sound: boolean) {
   set({ sound });
   if (sound) playSound('mark');
+}
+
+export function setChatOpen(chatOpen: boolean) {
+  set({ chatOpen, chatRead: state.chat.at(-1)?.id ?? 0 });
 }
 
 export function createRoom(name: string) {

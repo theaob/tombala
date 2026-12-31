@@ -25,7 +25,10 @@ export const CODE_ALPHABET = 'BCDFGHJKLMNPRSTVYZ';
 export const MIN_INTERVAL_MS = 3_000;
 export const MAX_INTERVAL_MS = 15_000;
 
-export const EMOJIS = ['😂', '👏', '🎉', '😱', '😭', '🔥', '🤞', '😡', '🥳', '❤️'] as const;
+export const EMOJIS = [
+  '😂', '👏', '🎉', '💩', '👎🏻', '🤮', '😱', '😭',
+  '🔥', '🤡', '🤞', '😡', '🥳', '❤️', '🙄', '😴',
+] as const;
 
 /** 3 rows of 9 columns; null is a blank square. */
 export type Grid = (number | null)[][];
